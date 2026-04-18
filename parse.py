@@ -159,9 +159,14 @@ def _process_year(bucket, year):
             escape='"',
             all_varchar=true,
             sample_size=-1,
-            ignore_errors=false
+            null_padding=true,
+            ignore_errors=true,
+            store_rejects=true
         )
     """)
+    rejects = con.execute("SELECT COUNT(*) FROM reject_errors").fetchone()[0] if con.execute("SELECT COUNT(*) FROM duckdb_tables() WHERE table_name='reject_errors'").fetchone()[0] else 0
+    if rejects:
+        print(f"    rejected rows: {rejects:,}", flush=True)
     n_rows = con.execute("SELECT COUNT(*) FROM raw").fetchone()[0]
     print(f"    rows: {n_rows:,}", flush=True)
 
