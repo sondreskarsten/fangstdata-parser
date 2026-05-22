@@ -1,71 +1,104 @@
 # fangstdata-parser
 
-Transforms raw fangstdata CSVs into query-ready hive-partitioned parquet. No CDC — this is panel data (one row per landing line), not state data.
+Transforms raw fangstdata CSVs into hive-partitioned parquet. No CDC — this is panel data, not state data. Each row is an immutable historical observation (one species line item on one sluttseddel).
 
-## What's in each row?
+## LUAS
 
-One row = one line item on one sluttseddel. A single landing of mixed species produces multiple rows (one per species × product form × quality grade). There are 133 columns; the ones that matter for credit monitoring:
+**(dokumentnummer, linjenummer)**. Globally unique. `dokumentnummer` identifies the sluttseddel, `linjenummer` the line item within it.
 
-### Vessel identification
-| Field | Example | Join to |
-|---|---|---|
-| `fartoy_id` | "12345" | fiskeridir vessel registry `vessel_id` |
-| `radiokallesignal_seddel` | "LGWH" | fiskeridir `radio_call_sign` → orgnr |
-| `fartoynavn` | "SLAATTERØY" | display name at time of landing |
-| `registreringsmerke_seddel` | "M-0005-AV" | vessel registration mark |
+## Schema (133 columns, key subset)
+
+### Vessel identity
+
+| Column | Type | Null rate | Join to |
+|---|---|---|---|
+| `fartoy_id` | string | <1% | fiskeridir-parser `vessel_id` |
+| `radiokallesignal_seddel` | string | ~10% | fiskeridir `radio_call_sign` → orgnr |
+| `fartoynavn` | string | <1% | display (name at time of landing, may differ from current) |
+| `registreringsmerke_seddel` | string | <1% | vessel registration mark |
+
+**The orgnr is NOT in fangstdata.** You must join via `radiokallesignal_seddel` to `fiskeridir/parsed/v1/state/{date}.parquet` on `radio_call_sign` to get orgnr. ~90% match rate. The 10% that don't match are foreign vessels landing in Norway.
 
 ### Catch metrics
-| Field | Example | Use |
+
+| Column | Type | Description |
 |---|---|---|
-| `rundvekt` | 15230.5 | **Round weight in kg** — the headline catch figure |
-| `fangstverdi` | 1523050.0 | **Catch value in NOK** — what the salgslag paid |
-| `art` | "Torsk" | Species name (Norwegian) |
-| `art_fao` | "COD" | Species FAO code |
-| `redskap_hovedgruppe` | "Trål" | Gear category (Trål/Not/Konvensjonelle/Annet) |
-| `kvotetype` | "Vanlig kvote" | Quota type used (97% = Vanlig kvote) |
-| `besetning` | 8 | Crew size on this trip |
+| `rundvekt` | float64 | **Round weight in kg** (headline catch figure) |
+| `fangstverdi` | float64 | Catch value in NOK (what the salgslag paid the vessel) |
+| `produktvekt` | float64 | Product weight (after processing, ≤ rundvekt) |
+| `bruttovekt` | float64 | Gross weight including packaging |
+| `enhetspris_for_fisker` | float64 | NOK per kg paid to vessel |
+| `belop_for_fisker` | float64 | Total NOK to vessel for this line |
+| `antall_stykk` | int | Piece count (for species sold by unit, e.g., king crab) |
 
-### Time and place
-| Field | Example | Use |
+**Gotcha**: `fangstverdi` can be 0 or negative for some sluttsedler (processing fees, quality deductions). Filter `fangstverdi > 0` for revenue analysis.
+
+### Classification
+
+| Column | Description | Cardinality |
 |---|---|---|
-| `fangstar` | 2024 | Catch year |
-| `siste_fangstdato` | "2024-03-15" | Last fishing date in this trip |
-| `landingsdato` | "2024-03-16" | Date of landing (delivery to buyer) |
-| `hovedomrade` | "Norskehavet" | Main fishing area |
-| `kyst_hav_kode` | "H" | Coast (K) or ocean (H) |
-| `landingskommune` | "Ålesund" | Where delivered |
+| `art` | Species (Norwegian) | ~156 distinct |
+| `art_fao` | FAO species code | ~156 |
+| `art_hovedgruppe` | Species group (Torskefisk, Pelagisk, Skalldyr, ...) | ~8 |
+| `redskap_hovedgruppe` | Gear category | 4: Trål, Not, Konvensjonelle, Annet |
+| `kvotetype` | Quota type used | ~10 (97% = "Vanlig kvote") |
+| `lengdegruppe` | FDIR vessel length group | 5: Under 11m, 11-14.99m, 15-20.99m, 21-27.99m, 28m+ |
 
-### Vessel characteristics (at time of landing)
-| Field | Example | Use |
+### Time
+
+| Column | Type | Description |
 |---|---|---|
-| `lengdegruppe` | "28 m og over" | FDIR length group — the industry's standard vessel classification |
-| `storste_lengde` | 69.7 | Vessel length at landing time |
-| `bruttotonnasje_annen` | 2187 | Gross tonnage |
+| `fangstar` | string (castable to int) | Catch year |
+| `siste_fangstdato` | string (YYYY-MM-DD) | Last fishing date in trip |
+| `landingsdato` | string (YYYY-MM-DD) | Date of delivery to buyer |
+| `landingsmaned` | string | Landing month name |
 
-## Why not CDC?
+**Gotcha**: `fangstar` is string in the parquet, not int. Cast before GROUP BY or you get string sorting ("2020" < "2021" works, but comparisons with integers fail silently in some engines).
 
-Fangstdata is not state data — there's no "current state" that changes. Each sluttseddel is a historical fact. The parser writes one parquet per year, overwriting when the source CSV updates (salgslag revisions). The `dokumentnummer` + `linjenummer` combination is unique per row across all years.
+### Geography
+
+| Column | Description |
+|---|---|
+| `hovedomrade` | Main fishing area (e.g., "Norskehavet", "Barentshavet") |
+| `kyst_hav_kode` | Coast (K) vs ocean (H) |
+| `landingskommune` | Municipality where catch was delivered |
+| `lon_hovedomrade`, `lat_hovedomrade` | Centroid of fishing area |
+
+## Volume
+
+| Year | Rows | Distinct vessels | Catch (kt) | Value (BNOK) |
+|---|---|---|---|---|
+| 2020 | 856K | 4,556 | 2,501 | 21.5 |
+| 2021 | 952K | 4,669 | 2,594 | 23.5 |
+| 2022 | 948K | 4,766 | 2,705 | 30.0 |
+| 2023 | 969K | 4,821 | 2,621 | 31.3 |
+| 2024 | 988K | 4,730 | 2,707 | 36.0 |
 
 ## GCS layout
 
 ```
-gs://sondre_brreg_data/fangstdata/
-├── raw/{year}.csv.zip                   from fangstdata-collector
-└── parsed/v1/year={year}/part-0.parquet  hive-partitioned by year
+gs://sondre_brreg_data/fangstdata/parsed/v1/year={year}/part-0.parquet
 ```
 
-## Key metrics derivable from this data
+Hive-partitioned by year. One file per year. Total ~900 MB across all years.
 
-| Metric | Query | Credit use |
-|---|---|---|
-| Annual catch per vessel | `SUM(rundvekt) GROUP BY fartoy_id, fangstar` | Revenue proxy |
-| YTD catch vs prior year | Filter by `siste_fangstdato <= today`, compare years | Early warning |
-| Species concentration | `SUM(rundvekt) GROUP BY fartoy_id, art` / total | Diversification risk |
-| CPUE (catch per unit effort) | `SUM(rundvekt) / COUNT(DISTINCT siste_fangstdato)` | Efficiency trend |
-| Landing frequency | `COUNT(DISTINCT siste_fangstdato)` per vessel-year | Activity level |
-| Value per tonne | `SUM(fangstverdi) / SUM(rundvekt) * 1000` | Pricing trend |
+## Common queries
 
-## Downstream consumers
+```sql
+-- Annual catch per vessel (join to orgnr at query time)
+SELECT f.fartoy_id, fr.orgnr, f.fangstar,
+  SUM(f.rundvekt)/1000 AS tonnes,
+  SUM(f.fangstverdi)/1000 AS value_knok
+FROM fangstdata f
+LEFT JOIN fartoy fr ON f.radiokallesignal_seddel = fr.radio_call_sign
+GROUP BY 1, 2, 3
 
-→ **fleet_panel** (gold materialization): joins to fartøyregisteret on `radiokallesignal_seddel = radio_call_sign`, aggregates per vessel-year
-→ **capacity_utilization** (gold): aggregates by lengdegruppe × gear × year for FDIR benchmarking
+-- YTD comparison (requires siste_fangstdato filtering)
+-- Species concentration (Herfindahl index per vessel-year)
+-- CPUE = SUM(rundvekt) / COUNT(DISTINCT siste_fangstdato) per vessel-year
+```
+
+## Downstream
+
+→ fleet_panel (gold): joined to fartøyregisteret on callsign, aggregated per vessel-year
+→ capacity_utilization (gold): aggregated by lengdegruppe × gear × year
